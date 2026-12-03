@@ -83,6 +83,7 @@ export default {
         if (!need) return reply("not found", 404);
         const plan = PLANS[user.sub] || "COPPER";
         if ((RANK[plan] ?? 0) < RANK[need]) return reply("plan required", 403);
+        if (!(await env.BUCKET.head(file))) return reply("file missing", 404);
         const ttl = Math.min(Math.max(Number(env.LINK_TTL) || TTL, 10), 3600); // 環境変数 LINK_TTL（秒）で変更可。10〜3600秒
         const exp = Math.floor(Date.now() / 1000) + ttl;
         const sig = await sign(file + "." + exp);
