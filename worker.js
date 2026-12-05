@@ -135,6 +135,12 @@ export default {
       if (!o) return reply("not found", 404);
       return new Response(o.body, { headers: { "Content-Type": "image/png", "Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff" } });
     }
+    // 診断用：設定が入っているか、R2にファイルがあるかを true/false で返す（秘密の値は返さない）
+    if (path === "/api/health" && req.method === "GET") {
+      const files = {};
+      for (const f of Object.keys(FILES)) files[f] = env.BUCKET ? !!(await env.BUCKET.head(f)) : false;
+      return Response.json({ bucket: !!env.BUCKET, uploadToken: !!env.UPLOAD_TOKEN, allowOriginCount: allowed.length, files }, { headers: cors });
+    }
     if (path === "/api/commands" && req.method === "GET") {
       return new Response(JSON.stringify(COMMANDS), { headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" } });
     }
