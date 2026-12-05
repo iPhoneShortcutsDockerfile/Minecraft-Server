@@ -47,6 +47,33 @@ async function currentIconId(env, uid) {
   try { return (await o.json()).id || null; } catch (e) { return null; }
 }
 
+// ===== アカウント（名前・パスワード）。秘密の鍵 FIREBASE_SERVICE_ACCOUNT が必要 =====
+const PBKDF2_ITER = 30000; // 無料プランのCPU時間に収まるよう控えめ。パスワードは10文字以上にしている
+const fromHex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
+async function pbkdf2(password, saltBytes, iter) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: saltBytes, iterations: iter }, key, 256));
+}
+const nameKeyOf = (n) => n.normalize("NFKC").toLowerCase();
+const validName = (n) => /^[\p{L}\p{N}_-]{2,20}$/u.test(n);
+async function getJson(env, key) {
+  const o = await env.BUCKET.get(key);
+  if (!o) return null;
+  try { return await o.json(); } catch (e) { return null; }
+}
+const putJson = (env, key, v) => env.BUCKET.put(key, JSON.stringify(v), { httpMetadata: { contentType: "application/json" } });
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function customToken(env, uid) {
+  const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
+  const now = Math.floor(Date.now() / 1000);
+  const head = b64url(enc.encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const body = b64url(enc.encode(JSON.stringify({ iss: sa.client_email, sub: sa.client_email, aud: "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit", iat: now, exp: now + 3600, uid })));
+  const pem = sa.private_key.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const key = await crypto.subtle.importKey("pkcs8", Uint8Array.from(atob(pem), (c) => c.charCodeAt(0)), { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, enc.encode(head + "." + body));
+  return head + "." + body + "." + b64url(sig);
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url), path = url.pathname;
@@ -107,7 +134,8 @@ export default {
       try {
         const user = await getUser(req);
         const id = await currentIconId(env, user.sub);
-        return Response.json({ icon: id ? `${url.origin}/icon/${id}` : null, plan: PLANS[user.sub] || "COPPER" }, { headers: cors });
+        const ac = (await getJson(env, "acct/uid/" + user.sub)) || {};
+        return Response.json({ icon: id ? `${url.origin}/icon/${id}` : null, plan: PLANS[user.sub] || "COPPER", name: ac.name || "", hasPassword: !!ac.hash }, { headers: cors });
       } catch (e) { return reply("unauthorized", 401); }
     }
     if (path === "/api/icon" && (req.method === "POST" || req.method === "DELETE")) {
@@ -140,6 +168,54 @@ export default {
       const files = {};
       for (const f of Object.keys(FILES)) files[f] = env.BUCKET ? !!(await env.BUCKET.head(f)) : false;
       return Response.json({ bucket: !!env.BUCKET, uploadToken: !!env.UPLOAD_TOKEN, allowOriginCount: allowed.length, files }, { headers: cors });
+    }
+    // 名前の設定・変更（ほかの人と同じ名前は不可）
+    if (path === "/api/account/name" && req.method === "POST") {
+      let user;
+      try { user = await getUser(req); } catch (e) { return reply("unauthorized", 401); }
+      const { name } = await req.json().catch(() => ({}));
+      if (typeof name !== "string" || !validName(name.trim())) return reply("bad name", 400);
+      const nm = name.trim(), key = nameKeyOf(nm);
+      const taken = await getJson(env, "acct/name/" + encodeURIComponent(key));
+      if (taken && taken.uid !== user.sub) return reply("name taken", 409);
+      const ac = (await getJson(env, "acct/uid/" + user.sub)) || {};
+      if (ac.nameKey && ac.nameKey !== key) await env.BUCKET.delete("acct/name/" + encodeURIComponent(ac.nameKey));
+      await putJson(env, "acct/name/" + encodeURIComponent(key), { uid: user.sub });
+      await putJson(env, "acct/uid/" + user.sub, { ...ac, name: nm, nameKey: key });
+      return Response.json({ ok: true, name: nm }, { headers: cors });
+    }
+    // パスワードの設定・変更：直前（5分以内）に、今のアカウントで再ログインした人だけ
+    if (path === "/api/account/password" && req.method === "POST") {
+      let user;
+      try { user = await getUser(req); } catch (e) { return reply("unauthorized", 401); }
+      if (!user.auth_time || Date.now() / 1000 - user.auth_time > 300) return reply("reauth required", 403);
+      const { password } = await req.json().catch(() => ({}));
+      if (typeof password !== "string" || password.length < 10 || password.length > 128) return reply("bad password", 400);
+      const ac = (await getJson(env, "acct/uid/" + user.sub)) || {};
+      if (!ac.nameKey) return reply("set name first", 400);
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      await putJson(env, "acct/uid/" + user.sub, { ...ac, salt: hex(salt), iter: PBKDF2_ITER, hash: await pbkdf2(password, salt, PBKDF2_ITER) });
+      return Response.json({ ok: true }, { headers: cors });
+    }
+    // 名前+パスワードでログイン：5回失敗すると15分ロック。名前がなくても同じ計算をして、違いを見分けられないようにする
+    if (path === "/api/login/password" && req.method === "POST") {
+      const { name, password } = await req.json().catch(() => ({}));
+      if (typeof name !== "string" || typeof password !== "string" || !validName(name.trim())) return reply("invalid", 401);
+      const key = nameKeyOf(name.trim()), lockKey = "fail/" + encodeURIComponent(key);
+      const lock = (await getJson(env, lockKey)) || { n: 0, until: 0 };
+      if (lock.until > Date.now() / 1000) return reply("locked", 429);
+      const idx = await getJson(env, "acct/name/" + encodeURIComponent(key));
+      const ac = idx ? await getJson(env, "acct/uid/" + idx.uid) : null;
+      const got = await pbkdf2(password, ac && ac.salt ? fromHex(ac.salt) : new Uint8Array(16), (ac && ac.iter) || PBKDF2_ITER);
+      const ok = !!(ac && ac.hash) && (await same(got, ac.hash));
+      if (!ok) {
+        lock.n += 1;
+        if (lock.n >= 5) { lock.until = Math.floor(Date.now() / 1000) + 900; lock.n = 0; }
+        await putJson(env, lockKey, lock);
+        return reply("invalid", 401);
+      }
+      if (lock.n) await env.BUCKET.delete(lockKey);
+      return Response.json({ token: await customToken(env, idx.uid) }, { headers: cors });
     }
     if (path === "/api/commands" && req.method === "GET") {
       return new Response(JSON.stringify(COMMANDS), { headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" } });
