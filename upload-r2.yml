@@ -1,0 +1,27 @@
+name: Upload files to R2
+on:
+  push:
+    branches: [backend]
+  workflow_dispatch:
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Upload .mcworld files to R2 via Worker
+        env:
+          WORKER_URL: https://minecraft-server.yuina070788.workers.dev
+          UPLOAD_TOKEN: ${{ secrets.UPLOAD_TOKEN }}
+        run: |
+          set -e
+          if [ -z "$UPLOAD_TOKEN" ]; then echo "ERROR: GitHub secret UPLOAD_TOKEN is empty"; exit 1; fi
+          shopt -s nullglob
+          files=(files/*.mcworld)
+          if [ ${#files[@]} -eq 0 ]; then echo "ERROR: no .mcworld file in files/"; exit 1; fi
+          for f in "${files[@]}"; do
+            name=$(basename "$f")
+            echo "uploading $name"
+            curl -fsS --retry 6 --retry-delay 20 --retry-all-errors \
+              -X PUT -H "Authorization: Bearer $UPLOAD_TOKEN" \
+              --data-binary @"$f" "$WORKER_URL/api/upload/$name"
+          done
